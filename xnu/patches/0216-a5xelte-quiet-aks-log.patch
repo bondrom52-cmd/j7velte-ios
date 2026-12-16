@@ -1,0 +1,26 @@
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -232,10 +232,19 @@
+ 		break;
+ 	}
+ 
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	/*
++	 * 0216: Spotlight calls this many times a second; logging every call
++	 * filled the persistent ring and made the log thread rewrite megabytes
++	 * every ten seconds.  Keep the first calls and the failures only.
++	 */
++	static uint32_t ok_logged, failed_logged;
++	bool want = ret != kIOReturnSuccess ? failed_logged++ < 32 : ok_logged++ < 16;
++	if (want) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name,
++		    selector, arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	}
+ 	return ret;
+ }
+ #endif /* SWEET */

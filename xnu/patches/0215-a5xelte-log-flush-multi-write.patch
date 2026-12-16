@@ -1,0 +1,73 @@
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -408,10 +408,17 @@
+ 	uint32_t pending = 0;
+ 	int error = 0;
+ 
+-	/* only the writable root partition, the whole range */
++	/*
++	 * 0215: the writable root partition, or the console log ring.  The log
++	 * thread flushes a run of sectors with one CMD25 instead of one CMD24 per
++	 * sector, which held the disk lock for seconds every ten seconds.
++	 */
++	bool root_write = emmc_writable && (uint64_t)lba >= emmc_first_lba &&
++	    (uint64_t)lba - emmc_first_lba + count <= emmc_nsectors;
++	bool log_write = emmc_log_enabled && (uint64_t)lba >= emmc_log_first_lba &&
++	    (uint64_t)lba - emmc_log_first_lba + count <= A5_LOG_SECTORS;
+ 	if (!emmc_writable || count == 0 || count > EMMC_MULTI_MAX ||
+-		(uint64_t)lba < emmc_first_lba ||
+-		(uint64_t)lba - emmc_first_lba + count > emmc_nsectors) {
++	    (!root_write && !log_write)) {
+ 		return EROFS;
+ 	}
+ 	if (width > 2 || ver == 0 || ver == 0xffff ||
+@@ -1680,6 +1687,7 @@
+ {
+ 	uint64_t flushed = 0, seq = 0;
+ 	uint8_t sector[512];
++	static uint8_t chunk[EMMC_MULTI_MAX * 512u];
+ 	for (;;) {
+ 		(void)tsleep(&emmc_log_chan, PZERO, "a5log", hz * 10);
+ 		uint64_t total = os_atomic_load(&emmc_log_total, relaxed);
+@@ -1690,15 +1698,36 @@
+ 		int error = 0;
+ 		lck_mtx_lock(&a5xelte_emmc_lock);
+ 		while (pos < total && !error) {
+-			uint32_t block = (uint32_t)((pos % A5_LOG_SIZE) / 512u);
++			/*
++			 * 0215: whole runs of sectors per CMD25.  One CMD24 per sector
++			 * takes tens of milliseconds each, so a flush held
++			 * a5xelte_emmc_lock for seconds and every file read in the
++			 * system waited behind it.
++			 */
++			uint64_t base = pos & ~511ull;
++			uint32_t block = (uint32_t)((base % A5_LOG_SIZE) / 512u);
++			uint32_t want = (uint32_t)((total - base + 511u) / 512u);
++			uint32_t room = A5_LOG_SECTORS - block;
++			uint32_t n = want < room ? want : room;
++			if (n > EMMC_MULTI_MAX) {
++				n = EMMC_MULTI_MAX;
++			}
+ 			uint64_t lba = emmc_log_first_lba + 1u + block;
+-			if (lba >= emmc_log_first_lba + A5_LOG_SECTORS || lba > UINT32_MAX) {
++			if (n == 0 || lba + n > emmc_log_first_lba + A5_LOG_SECTORS ||
++			    lba + n - 1u > UINT32_MAX) {
+ 				error = EINVAL;
+ 				break;
+ 			}
+-			memcpy(sector, emmc_log_ring + (size_t)block * 512u, 512u);
+-			error = emmc_write_sector((uint32_t)lba, sector);
+-			pos += 512u - (pos & 511u);
++			memcpy(chunk, emmc_log_ring + (size_t)block * 512u, (size_t)n * 512u);
++			int merror = emmc_write_multi((uint32_t)lba, n, chunk);
++			if (merror) {
++				printf("A5XELTE LOG: CMD25 failed (%d), single sectors\n", merror);
++				emmc_stop_transmission();
++				for (uint32_t k = 0; k < n && !error; k++) {
++					error = emmc_write_sector((uint32_t)(lba + k), chunk + (size_t)k * 512u);
++				}
++			}
++			pos = base + (uint64_t)n * 512u;
+ 		}
+ 		if (!error) {
+ 			struct a5_log_header h = {

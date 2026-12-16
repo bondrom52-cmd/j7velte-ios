@@ -2254,3 +2254,45 @@ writes `parts4-final-info.txt` and the desktop README),
 `zipbuild/check_parts4.py` (checks zip CRC, sizes, README zip-size match, gz entry
 sha256, extracts `zipbuild/update-binary-p{1..4}.sh`).  Obsolete >4 GiB single-zip
 and parser test files were removed.
+
+
+### 2026-12-16 (evening): v41 touch works but is misaligned and slow; v41g GPU test; IO lock stalls
+
+- boot_v41 booted to the home screen.  Touch registers (`SWEET HID: SweetHIDTouch open`,
+  `ON7 INPUT: touch slot ...`), but taps land too low.  `SweetHIDTouch` keeps its
+  fallback logical size 1080x1920 (a5xelte_touch geometry stays 0/0 on j7velte) while
+  MMS-438 scaled the 720x1280 panel to 1080x2400 (`y*15/8`), so SweetHID clamped y at
+  1919 and every tap was ~25% too low.  The pulled log has 124 `SWEET HID: touch`
+  events with many `1919 edge` Y clamps; decoded copy logs\a5log-20261216-180751.txt.
+- 0214 changes the scale to `x*3/2, y*3/2` and clamps x/y at 1079/1919; pushed as
+  ios `8a1b518`.  Run 49865648834 was cancelled by GitHub runner capacity
+  (macos-15-intel not acquired), rerun queued.  0215/0216 then pushed as `761dd83`,
+  xnu run 49875039550 (queued 18:42Z).
+- GPU test: `boot_v41g.img` (sha256 `548E85D9...E701B554`, v41 kernel with
+  `on7tail=1 on7put=1 on7gl=1 on7mali=2 on7malistep=8`) initialised the Mali-T830
+  (`ON7 MALI: ... 200 chains ... failed 0`, `HakiosMali registered`) and libon7gl
+  loaded into backboardd (Mesa 25.0.7, Panfrost).  Display was black with flashing
+  text: every GL frame reports `none into an IOSurface that is known here
+  (framebuffer 0, texture 0)` and `0 shown by the host`, `attachImage ... not done`,
+  and backboardd's `SWEET SURF: sel 6 (wrap client image) refused` (0197).  No usable
+  acceleration yet: boot without the GPU tail args.  Log
+  logs\a5log-20261216-183707.txt.
+- Lag root cause: the logs have 617 (v41) / 890 (v41g) `IO slow` lines with multi-second
+  `waiting for the lock` (up to 23 s) while actual request work is only 8-9 ms / 128 KB.
+  The lock holder is `emmc_log_thread`: every 10 s it took `a5xelte_emmc_lock` and wrote
+  every dirty ring sector one at a time with CMD24; single-sector writes take tens of
+  ms each (about 44 sectors per flush -> a 3-13 s lock hold every 10 s).  v41 also
+  spammed `SWEET AKS: Spotlight sel 17` at ~160/s (58,322 lines), filling the 4 MiB ring
+  so each flush rewrote megabytes.
+- 0215 allows `emmc_write_multi` (CMD25) for the log area and flushes ring runs in
+  up-to-64 KiB chunks (single-sector fallback on error).  0216 logs only the first 16
+  successful AKS calls and 32 failures.  Together they should remove the periodic UI
+  freezes; touch and IO still need boot_v42 to verify.
+- Tools: `ios/tools/a5log.py` now accepts `A5XLOG1` (0200+) and old `A5LOG1` and prints
+  the magic; `pull_a5log.ps1` probes USERDATA then SYSTEM by header magic and calls adb
+  directly instead of `cmd /c` quoting.  Tested end-to-end on the recovery phone.
+- Phone state: OrangeFox recovery, BOOT restored to `boot_v41.img` (verified sha256
+  `6FED1942...E78A9D`) after the v41g test, J7WIN root+tail intact.  Next: when run
+  49875039550 succeeds pack `boot_v42.img` from its kernel with `Cpus=8 Usb=3 -NoSpam`
+  and args v34 set + `a5log=1 on7input=1 on7touch=1 on7tsp=1` (no GPU args), flash,
+  verify touch alignment and check the IO slow stall drop.

@@ -1,0 +1,38 @@
+--- a/bsd/dev/on7xelte_input.c
++++ b/bsd/dev/on7xelte_input.c
+@@ -273,7 +273,9 @@
+  *
+  * Everything is polled, so nothing depends on the ATTN pin any more: the
+  * ready status says whether a packet is queued and ATTN is only logged when
+- * a read fails.  Panel 720x1280 -> SweetHID's 1080x2400.
++ * a read fails.  Panel 720x1280 -> SweetHID's 1080x1920 (the fallback
++ * in SweetHID.cpp; a5xelte_touch.c's probe is off on j7velte so its
++ * geometry getter stays 0/0).
+  */
+ 
+ #define MIP_INFO        0x01
+@@ -403,13 +405,20 @@
+ 				continue;
+ 			}
+ 			if (down) {
+-				/* 720x1280 panel -> SweetHID's 1080x2400 logical size */
+-				int sx = x * 3 / 2, sy = y * 15 / 8;
++				/*
++				 * 0214: 720x1280 panel -> SweetHID's 1080x1920 logical
++				 * size.  SweetHID clamps y at fLogicalH - 1 = 1919
++				 * and divides by fLogicalH; feeding y * 15 / 8 (2400)
++				 * clamped the bottom fifth of the panel to the bottom
++				 * edge and put every tap 25% too low.  3/2 maps
++				 * 720x1280 onto 1080x1920, same 9:16 aspect.
++				 */
++				int sx = x * 3 / 2, sy = y * 3 / 2;
+ 				if (sx > 1079) {
+ 					sx = 1079;
+ 				}
+-				if (sy > 2399) {
+-					sy = 2399;
++				if (sy > 1919) {
++					sy = 1919;
+ 				}
+ 				if (shown < 8) {
+ 					printf("ON7 INPUT: touch slot %d raw %d,%d -> %d,%d p %u\n",
