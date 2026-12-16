@@ -1,0 +1,23 @@
+PART1 path=C:\Users\blaze\Desktop\iOS-j7velte-flash-part1.zip size=739323048
+  root1.img.gz off=0 data_off=42 size=660313091
+  boot.img off=660313133 data_off=660313171 size=33554432
+  boot_v41.img off=693867603 data_off=693867645 size=33554432
+  on7tail.bin off=727422077 data_off=727422118 size=11887616
+  META-INF/com/google/android/update-binary off=739309734 data_off=739309805 size=8093
+  META-INF/com/google/android/updater-script off=739317898 data_off=739317970 size=36
+  README.txt off=739318006 data_off=739318046 size=4522
+PART2 path=C:\Users\blaze\Desktop\iOS-j7velte-flash-part2.zip size=1583954248
+  root2.img.gz off=0 data_off=42 size=1583943713
+  META-INF/com/google/android/update-binary off=1583943755 data_off=1583943826 size=6728
+  META-INF/com/google/android/updater-script off=1583950554 data_off=1583950626 size=36
+  README.txt off=1583950662 data_off=1583950702 size=3235
+PART3 path=C:\Users\blaze\Desktop\iOS-j7velte-flash-part3.zip size=1472026375
+  root3.img.gz off=0 data_off=42 size=1472015731
+  META-INF/com/google/android/update-binary off=1472015773 data_off=1472015844 size=6837
+  META-INF/com/google/android/updater-script off=1472022681 data_off=1472022753 size=36
+  README.txt off=1472022789 data_off=1472022829 size=3235
+PART4 path=C:\Users\blaze\Desktop\iOS-j7velte-flash-part4.zip size=2095953047
+  root4.img.gz off=0 data_off=42 size=2095941455
+  META-INF/com/google/android/update-binary off=2095941497 data_off=2095941568 size=7766
+  META-INF/com/google/android/updater-script off=2095949334 data_off=2095949406 size=36
+  README.txt off=2095949442 data_off=2095949482 size=3254
