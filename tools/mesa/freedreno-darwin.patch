@@ -262,7 +262,7 @@ Only in b2/src/gallium/frontends/osmesa: osmesa.c.orig
    soversion : host_machine.system() == 'windows' ? '' : '8',
 --- a/src/gallium/targets/osmesa/osmesa_target.c
 +++ b/src/gallium/targets/osmesa/osmesa_target.c
-@@ -26,6 +26,87 @@
+@@ -26,6 +26,88 @@
  
  #include "sw/null/null_sw_winsys.h"
  
@@ -312,9 +312,9 @@ Only in b2/src/gallium/frontends/osmesa: osmesa.c.orig
 +osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface);
 +
 +/*
-+ * The memory of an IOSurface as a texture, to draw into and to draw with (Darwin on redwood):
-+ * the kernel's GPU driver makes a buffer of the surface. NULL: the screen is not the GPU's, or
-+ * the surface is not one plane of 32-bit pixels, blue first, in rows the GPU can address.
++ * The memory of an IOSurface as a texture, made a buffer of by the GPU's driver. NULL: not the
++ * GPU's screen, or not blue-first 32-bit pixels. CoreAnimation's display surfaces on iOS 16
++ * ('b3a8', two planes) have the picture in plane 0, plain blue-first 32-bit pixels.
 + */
 +struct pipe_resource *
 +osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface)
@@ -332,7 +332,8 @@ Only in b2/src/gallium/frontends/osmesa: osmesa.c.orig
 +
 +   if (gpu_fd < 0 || hakios_drm_surface(gpu_fd, &s) != 0)
 +      return NULL;
-+   if (s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0)
++   if (!((s.pixel_format == 0x42475241 /* 'BGRA' */ && s.planes == 0) ||
++         (s.pixel_format == 0x62336138 /* 'b3a8' */ && s.planes == 2)))
 +      return NULL;
 +   /* (the surface comes in as Linux's buffers come in by file descriptor: see hakios-drm) */
 +   templ.width0 = s.width;
@@ -350,7 +351,7 @@ Only in b2/src/gallium/frontends/osmesa: osmesa.c.orig
  
  struct pipe_screen *
  osmesa_create_screen(void);
-@@ -37,6 +118,12 @@
+@@ -37,6 +119,12 @@
     struct sw_winsys *winsys;
     struct pipe_screen *screen;
  

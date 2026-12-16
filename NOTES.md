@@ -2296,3 +2296,72 @@ and parser test files were removed.
   49875039550 succeeds pack `boot_v42.img` from its kernel with `Cpus=8 Usb=3 -NoSpam`
   and args v34 set + `a5log=1 on7input=1 on7touch=1 on7tsp=1` (no GPU args), flash,
   verify touch alignment and check the IO slow stall drop.
+
+### 2026-12-16 (night): 'b3a8' zero-copy fix; Andeveloperlab branch checked
+
+- The user pointed at `Andeveloperlab/ios-on7xelte` branch `on7xelte/fix-7870-addresses`
+  (`df71ae7`, "GPU working but no Metal").  Checked out as `refs/remotes/andeveloperlab/fix-7870`:
+  relative to the common base `86db964` it only adds `tools/mk-on7put-ci-patch.py`, a
+  `mesa_run` input in `xnu.yml` that embeds the `gpu-userland` artifact through on7put,
+  and `0201-on7xelte-on7put-mkdirs.patch`.  Its `tools/eagl` and `tools/mesa` are the
+  original on7xelte versions (which already have our port's zero-copy path); no different
+  GPU algorithm.  Their display is the 1242x2208 mode; our j7velte @2x surfaces are
+  CoreAnimation's `'b3a8'` 2-plane 828x1472, which eagl's `-attachImage:` and Mesa's
+  `osmesa_surface_resource()` refused.
+- `d498e87` (ios `j7velte`): both checks now accept `planes == 0 && ('BGRA' || 0)` or
+  `planes == 2 && 'b3a8'` (plane 0 is blue-first 32-bit pixels; bpe 4 still required).
+  Mesa run `49885141106` (mesa.yml, artifact `gpu-userland`) queued for the new
+  `libon7gl.dylib`/`libOSMesa.8.dylib`.
+- xnu run `49875039550` was cancelled after 41 min stuck in Deps (runner hang), then
+  rerun queued for `boot_v42.img` (0214/0215/0216).  Both runs queued on macos-15-intel
+  at 19:33Z.  After the mesa artifact: `make_tail.ps1 -MesaRun 49885141106`, flash the
+  tail, then boot with `on7tail=1 on7put=1 on7gl=1 on7mali=2 on7malistep=8` and watch
+  for `-attachImage ... 'b3a8'` accepted, `ON7 MALI: ... surface ... is buffer`, and
+  frames "drawn in place"/"shown by the host".
+
+### 2026-12-16 (late): GPU works for 5.5 minutes; Mali page-table leak found and fixed (0217)
+
+- CI: `222556d` sets `HOMEBREW_NO_AUTO_UPDATE`/`HOMEBREW_NO_INSTALL_CLEANUP`/
+  `HOMEBREW_NO_ANALYTICS` and creates `/usr/local/bin` on arm64 runners.  Run
+  `49889058386` (xnu, `macos-26`, `222556d`) succeeded and built `boot_v42.img`
+  (sha256 `93413105...C6FB7F6F`) and `boot_v42g.img` (`8617E34C...4E6A21390D`):
+  0214 touch scale fix, 0215 CMD25 log flush, 0216 AKS log quiet.  Run
+  `49888917890` (mesa, `macos-15-intel`) built tail `on7tail-49888917890.bin`
+  (11,887,616 bytes, sha256 `39E78438...AAEAACF9`) with the new `b3a8` userland.
+- Flashed that tail into J7WIN (+20 GiB) and booted the old `boot_v41g.img` kernel
+  with it (no v42 fixes yet).  Result: **real GPU rendering**.  Panfrost selected
+  `OpenGL ES 3.1 Mesa 25.0.7; Mali-T830 (Panfrost)`, `b3a8` 2-plane surfaces
+  imported (`surface 2 ... is buffer 8 at GPU 0x40f0000`), zero-copy `drawn in
+  place`, 18-20 ms frames; backboardd (pid 57) opened at 42.087 and ran 24,967
+  GPU job chains.  Log: `logs\a5log-20261216-202246.txt`.
+- It broke at ~5.5 minutes.  Mali pt-pool went 4/512 at 22.648 s -> first failure
+  `ON7 MALI: a buffer of 704512 bytes cannot be entered into the GPU's addresses
+  (pt pool 512/512)` at 336.322 s, then 1,335 allocation failures to 354.589 s,
+  GPU chains FAILED/reset (`js_status 00000058`), backboardd CRASH sig 11 at
+  342.088 (exit status 0xb), new backboardd pid 287 at 343.491, client 2 at
+  354.338 and Mesa softpipe at 355.424.  Cause: the 512-page GPU page-table pool
+  (512 x 4 KB = 1 GB of 2 MB regions) filled because `hakios_mali_unmap` never
+  returned empty 2 MB-region leaf tables.
+- **0217** (`383b703`, `ios/xnu/patches/0217-a5xelte-mali-free-page-tables.patch`):
+  adds `on7_pool_free[]`/`on7_pool_nfree` free list, zeroes reused table pages in
+  `on7_pt_next`, adds `on7_pt_drop()` reclaiming empty leaf tables and calls it for
+  every touched 2 MB region from `hakios_mali_unmap` (Panfrost BO free already
+  reaches `hakios_mali_unmap` through `drmCloseBufferHandle`/`DRM_IOCTL_GEM_CLOSE`).
+  xnu run `49897197789` (`macos-26`) dispatched for the 0217 kernel; push run
+  `49897171625` cancelled.
+- User-reported issues still to chase: still laggy; wants wallpaper visible; many
+  kernel panics / loading spinner when GPU is stressed; "a lot of kernel debug"
+  text; Settings icons do not load; red bar at top; Control Center does not work
+  from the start; taps had to be slightly above Settings (0214 in v42); GPU did not
+  work (0217 to verify); battery pull with charger plugged does not power off.
+- New log observations (old v41g kernel): many daemons exit `status 0x9` (SIGKILL)
+  ~60-130 s, `driverkitd` crash `reason ns 1 code 0x7`, SpringBoard only starts
+  creating surfaces after ~120 s; IO slow lock waits up to ~4.3 s and AKS spam are
+  still in v41 (0215/0216 should fix); `'w30r'` 0-plane `-attachImage:` still
+  refused (`not done`) - 1 draw in a frame (Search field text) falls back to
+  host/copy, not the main display path.
+- Phone state: OrangeFox recovery, BOOT `boot_v41g.img`, J7WIN root+tail
+  (`on7tail-49888917890.bin`) installed; `boot_v42*.img` built but not flashed.
+  Next: when run `49897197789` succeeds build `boot_v43.img`/`boot_v43g.img` with
+  0217, flash `boot_v43g.img`, boot, pull log and check Panfrost stays active, no
+  `pt pool 512/512`, touch coords in 1080x1920, IO slow/AKS reduced.

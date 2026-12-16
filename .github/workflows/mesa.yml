@@ -21,6 +21,11 @@ on:
 permissions:
   contents: read
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+
 jobs:
   build:
     # push runs (no inputs) use the Intel pool: the arm64 macos-15 pool is capacity-starved

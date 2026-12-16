@@ -1,0 +1,103 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1081,6 +1081,8 @@
+ static uint8_t *on7_pool_va;
+ static uint64_t on7_pool_pa;
+ static uint32_t on7_pool_pages, on7_pool_used = 1;     /* page 0 = L0 */
++static uint32_t on7_pool_free[ON7_POOL_PAGES];  /* 0217: page numbers (1..used-1) given back */
++static uint32_t on7_pool_nfree;
+ static uint64_t on7_pool_dirty_lo = ~0ull, on7_pool_dirty_hi;
+ static uint64_t on7_mali_transtab;
+ static uint32_t on7_mali_shader, on7_mali_tiler, on7_mali_l2;
+@@ -1170,13 +1172,23 @@
+ 	if ((*e & 3) == 3) {
+ 		return on7_pool_table(*e & 0x000000fffffff000ull);
+ 	}
+-	if (!make || on7_pool_used >= on7_pool_pages) {
+-		if (make) {
+-			on7_mali_pt_fail++;
+-		}
++	if (!make) {
+ 		return NULL;
+ 	}
+-	uint64_t pa = on7_pool_pa + (uint64_t)on7_pool_used++ * 4096;
++	uint32_t page;
++	if (on7_pool_nfree > 0) {
++		page = on7_pool_free[--on7_pool_nfree];
++	} else if (on7_pool_used < on7_pool_pages) {
++		page = on7_pool_used++;
++	} else {
++		on7_mali_pt_fail++;
++		return NULL;
++	}
++	uint64_t pa = on7_pool_pa + (uint64_t)page * 4096;
++	uint64_t *table = on7_pool_table(pa);
++	for (unsigned i = 0; i < 512; i++) {
++		table[i] = 0;
++	}
+ 	*e = pa | ON7_PTE_TABLE;
+ 	on7_pool_dirty(e);
+ 	if (pa < on7_pool_dirty_lo) {
+@@ -1185,7 +1197,7 @@
+ 	if (pa + 4096 > on7_pool_dirty_hi) {
+ 		on7_pool_dirty_hi = pa + 4096;
+ 	}
+-	return on7_pool_table(pa);
++	return table;
+ }
+ 
+ static uint64_t *
+@@ -1200,6 +1212,43 @@
+ 		t = on7_pt_next(&t[(va >> 21) & 511], make);
+ 	}
+ 	return t != NULL ? &t[(va >> 12) & 511] : NULL;
++}
++
++/*
++ * 0217: give back the table of a 2 MB region once nothing in it is mapped.  Without this the
++ * pool (512 pages: 1 GB of 2 MB regions at a time) ran out after some minutes of use: every
++ * region a buffer touched took a page, and unmapping never returned one.  A later buffer that
++ * landed in a new region then failed to map ("cannot be entered into the GPU's addresses
++ * (pt pool 512/512)"), the GPU client crashed, and the window server fell back to softpipe.
++ */
++static void
++on7_pt_drop(uint64_t va)
++{
++	uint64_t *t = on7_pool_table(on7_pool_pa);
++	t = on7_pt_next(&t[(va >> 39) & 511], false);
++	if (t != NULL) {
++		t = on7_pt_next(&t[(va >> 30) & 511], false);
++	}
++	if (t == NULL) {
++		return;
++	}
++	uint64_t *e = &t[(va >> 21) & 511];
++	if ((*e & 3) != 3) {
++		return;
++	}
++	uint64_t pa = *e & 0x000000fffffff000ull;
++	uint64_t *leaf = on7_pool_table(pa);
++	for (unsigned i = 0; i < 512; i++) {
++		if (leaf[i] != 0) {
++			return;
++		}
++	}
++	*e = 0;
++	on7_pool_dirty(e);
++	uint32_t page = (uint32_t)((pa - on7_pool_pa) >> 12);
++	if (page > 0 && page < on7_pool_used && on7_pool_nfree < ON7_POOL_PAGES) {
++		on7_pool_free[on7_pool_nfree++] = page;
++	}
+ }
+ 
+ static void
+@@ -1414,6 +1463,9 @@
+ 			*e = 0;
+ 			on7_pool_dirty(e);
+ 		}
++	}
++	for (uint64_t r = gpu_va & ~0x1fffffull; r < gpu_va + size; r += 0x200000) {
++		on7_pt_drop(r);
+ 	}
+ 	on7_as_flush(on7_gpu_regs);
+ 	uint64_t g = gpu_va / MALI_VA_GRANULE, count = on7_va_granules(size);

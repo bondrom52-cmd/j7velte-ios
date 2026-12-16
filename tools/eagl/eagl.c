@@ -4584,6 +4584,7 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	struct image *image;
 	GLint texture = 0;
 	uint32_t pixels;
+	size_t planes;
 	uint64_t began;
 
 	(void)selector;
@@ -4594,10 +4595,15 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	clear_now(e);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
 	pixels = IOSurfaceGetPixelFormat(surface);
-	if (target != GL_TEXTURE_2D || texture == 0 || (pixels != 'BGRA' && pixels != 0) ||
-	    IOSurfaceGetBytesPerElement(surface) != 4 || IOSurfaceGetPlaneCount(surface) != 0) {
-		say("hakios-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s': not done\n", target, texture,
-		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) });
+	planes = IOSurfaceGetPlaneCount(surface);
+	/*
+	 * 'b3a8' (CoreAnimation's own display surfaces on iOS 16) has two planes; the picture is
+	 * plane 0, blue-first 32-bit pixels, which is what the kernel's GPU driver describes.
+	 */
+	if (target != GL_TEXTURE_2D || texture == 0 || IOSurfaceGetBytesPerElement(surface) != 4 ||
+	    !((planes == 0 && (pixels == 'BGRA' || pixels == 0)) || (planes == 2 && pixels == 'b3a8'))) {
+		say("hakios-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s' (%zu planes): not done\n", target,
+		    texture, (const char *)&(uint32_t){ __builtin_bswap32(pixels) }, planes);
 		return NO;
 	}
 	if ((image = image_new(e, (GLuint)texture, surface)) == NULL) {
