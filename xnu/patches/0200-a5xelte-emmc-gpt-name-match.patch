@@ -1,0 +1,112 @@
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -931,6 +931,60 @@
+ 	return crc;
+ }
+ 
++/* GPT names arrive as UTF-16 ASCII straight from the Samsung PIT, which mixes
++ * upper and lower case, so compare the area name ignoring case. */
++static bool
++emmc_name_is(const uint8_t *p, const char *name)
++{
++	for (unsigned k = 0;; k++) {
++		uint8_t lo = p[56 + k * 2];
++		uint8_t hi = p[57 + k * 2];
++		uint8_t c = (uint8_t)name[k];
++
++		if (hi) {
++			return false;
++		}
++		if (lo >= 'a' && lo <= 'z') {
++			lo = (uint8_t)(lo - ('a' - 'A'));
++		}
++		if (c >= 'a' && c <= 'z') {
++			c = (uint8_t)(c - ('a' - 'A'));
++		}
++		if (lo != c) {
++			return false;
++		}
++		if (!c) {
++			return true;
++		}
++	}
++}
++
++/* The root candidates are by far the largest areas; naming only those keeps
++ * the panel console readable (128 GPT entries would scroll the log away). */
++static void
++emmc_note_area(const uint8_t *p, unsigned slot)
++{
++	uint64_t first = emmc_le64(p + 32);
++	uint64_t last = emmc_le64(p + 40);
++	char name[37];
++	unsigned n = 0;
++
++	if (!first || last < first || last - first + 1 < (1ull << 20)) {
++		return; /* unused entry, or under 512 MiB */
++	}
++	for (unsigned k = 0; k < 36; k++) {
++		uint8_t lo = p[56 + k * 2];
++
++		if (!lo || p[57 + k * 2]) {
++			break;
++		}
++		name[n++] = (char)lo;
++	}
++	name[n] = 0;
++	printf("A5XELTE eMMC: GPT[%u] '%s' first=%llu sectors=%llu\n", slot,
++	    name, first, last - first + 1);
++}
++
+ static int
+ emmc_find_root_partition(void)
+ {
+@@ -938,9 +992,8 @@
+ 	(void)PE_parse_boot_argn("emmcroot", emmc_partition_name,
+ 	    sizeof(emmc_partition_name));
+ 	emmc_partition_name[sizeof(emmc_partition_name) - 1] = '\0';
+-	if (strcmp(emmc_partition_name, "SYSTEM") &&
+-	    strcmp(emmc_partition_name, "USERDATA")) {
+-		printf("A5XELTE eMMC: emmcroot must be SYSTEM or USERDATA\n");
++	if (!emmc_partition_name[0]) {
++		printf("A5XELTE eMMC: emmcroot=<GPT area> is required\n");
+ 		return EINVAL;
+ 	}
+ 	emmc_first_lba = 0;
+@@ -984,23 +1037,10 @@
+ 		crc = emmc_crc32(crc, entry, 512);
+ 		for (uint32_t j = 0; j < 4; j++) {
+ 			const uint8_t *p = entry + j * 128;
+-			bool match = true;
+-			bool system_match = true;
+-			static const char system_name[] = "SYSTEM";
+-			for (unsigned k = 0; k <= strlen(emmc_partition_name); k++) {
+-				if (p[56 + k * 2] != (uint8_t)emmc_partition_name[k] ||
+-				    p[57 + k * 2] != 0) {
+-					match = false;
+-					break;
+-				}
+-			}
+-			for (unsigned k = 0; k < sizeof(system_name); k++) {
+-				if (p[56 + k * 2] != (uint8_t)system_name[k] ||
+-				    p[57 + k * 2] != 0) {
+-					system_match = false;
+-					break;
+-				}
+-			}
++			bool match = emmc_name_is(p, emmc_partition_name);
++			bool system_match = emmc_name_is(p, "SYSTEM");
++
++			emmc_note_area(p, s * 4 + j);
+ 			if (match || system_match) {
+ 				uint64_t first = emmc_le64(p + 32);
+ 				uint64_t last = emmc_le64(p + 40);
+@@ -1033,7 +1073,7 @@
+ 	}
+ 	int enable_write = 0;
+ 	(void)PE_parse_boot_argn("emmcwrite", &enable_write, sizeof(enable_write));
+-	emmc_writable = !strcmp(emmc_partition_name, "USERDATA") && enable_write == 1;
++	emmc_writable = enable_write == 1;
+ 	printf("A5XELTE eMMC: GPT %s first=%llu sectors=%llu %s\n",
+ 	    emmc_partition_name, emmc_first_lba, emmc_nsectors,
+ 	    emmc_writable ? "writable" : "read-only");

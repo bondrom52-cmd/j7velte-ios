@@ -1,0 +1,128 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -737,6 +737,117 @@
+ 		}
+ 	}
+ }
++
++/*
++ * 0209: the same install-from-the-kernel as on7put, but the file bytes are
++ * staged in the unused tail of the J7WIN partition instead of the BOOT image
++ * (Mesa's OSMesa is 11 MB; the kernel has ~3 MB under the DTB).  The 20 GiB
++ * HFS+ volume ends exactly where the root image ends; J7WIN is ~1 GiB larger.
++ * Layout at ON7TAIL_BASE (little endian; tools/on7tail-blob.py):
++ *   on7tail_hdr (4096 bytes used), then the files, each 512-aligned.
++ * Boot-arg on7tail=1.
++ */
++#define ON7TAIL_BASE     21474836480ULL          /* 20 GiB: end of the HFS+ volume */
++#define ON7TAIL_MAGIC    0x314c494154374e4fULL   /* "ON7TAIL1" */
++#define ON7TAIL_VERSION  1u
++#define ON7TAIL_HDR      4096u
++#define ON7TAIL_MAX      16u
++#define ON7TAIL_MAX_FILE (32u << 20)
++
++struct on7tail_entry {
++	char path[120];
++	uint32_t mode;
++	uint32_t len;
++	uint64_t off;            /* from the header's data_off */
++	uint64_t fnv;            /* FNV-1a 64 of the file */
++} __attribute__((packed));
++
++struct on7tail_hdr {
++	uint64_t magic;
++	uint32_t version;
++	uint32_t count;
++	uint32_t hdr_size;
++	uint32_t reserved;
++	uint64_t data_off;       /* partition offset of the first file */
++	struct on7tail_entry entry[ON7TAIL_MAX];
++} __attribute__((packed));
++
++extern int a5xelte_emmc_read_part(uint64_t off, void *buf, size_t len);
++
++static void
++on7tail_install(void)
++{
++	uint32_t on = 0;
++	struct on7tail_hdr *h;
++	unsigned int i;
++
++	if (!PE_parse_boot_argn("on7tail", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	h = kalloc_data(sizeof(*h), Z_WAITOK | Z_ZERO);
++	if (h == NULL) {
++		printf("ON7 TAIL: no memory for the manifest\n");
++		return;
++	}
++	if (a5xelte_emmc_read_part(ON7TAIL_BASE, h, sizeof(*h)) != 0) {
++		printf("ON7 TAIL: cannot read the manifest\n");
++		goto out;
++	}
++	if (h->magic != ON7TAIL_MAGIC || h->version != ON7TAIL_VERSION ||
++	    h->hdr_size != ON7TAIL_HDR || h->count > ON7TAIL_MAX ||
++	    h->data_off < ON7TAIL_BASE + ON7TAIL_HDR ||
++	    h->data_off > ON7TAIL_BASE + (128u << 20)) {
++		printf("ON7 TAIL: no manifest (magic %016llx version %u count %u)\n",
++		    (unsigned long long)h->magic, h->version, h->count);
++		goto out;
++	}
++	printf("ON7 TAIL: manifest %016llx, %u files, data at %llu\n",
++	    (unsigned long long)h->magic, h->count, (unsigned long long)h->data_off);
++	for (i = 0; i < h->count; i++) {
++		const struct on7tail_entry *e = &h->entry[i];
++		unsigned char *buf, *cur = NULL;
++		uint32_t curlen = 0;
++		int err, created;
++
++		if (e->path[0] != '/' || e->path[sizeof(e->path) - 1] != 0 ||
++		    e->len == 0 || e->len > ON7TAIL_MAX_FILE || e->off > (128u << 20)) {
++			printf("ON7 TAIL: entry %u is not usable, skipped\n", i);
++			continue;
++		}
++		buf = kalloc_data((vm_size_t)e->len + 512, Z_WAITOK | Z_ZERO);
++		if (buf == NULL) {
++			printf("ON7 TAIL: %s: no memory\n", e->path);
++			continue;
++		}
++		err = a5xelte_emmc_read_part(h->data_off + e->off, buf, e->len);
++		if (err != 0 || on7put_fnv(buf, e->len) != e->fnv) {
++			printf("ON7 TAIL: %s: cannot read (%d) or hash mismatch\n", e->path,
++			    err);
++			kfree_data(buf, (vm_size_t)e->len + 512);
++			continue;
++		}
++		err = on7put_read(e->path, &cur, &curlen);
++		if (err == 0 && curlen == e->len && on7put_fnv(cur, curlen) == e->fnv) {
++			printf("ON7 TAIL: %s: already the payload (%u bytes)\n", e->path, curlen);
++			kfree_data(cur, (vm_size_t)curlen + 1);
++			kfree_data(buf, (vm_size_t)e->len + 512);
++			continue;
++		}
++		if (err == 0) {
++			kfree_data(cur, (vm_size_t)curlen + 1);
++		}
++		created = (err == ENOENT);
++		err = on7put_write(e->path, buf, e->len, e->mode, created);
++		if (err != 0) {
++			printf("ON7 TAIL: %s: write error %d\n", e->path, err);
++		} else {
++			printf("ON7 TAIL: %s: %u bytes, mode 0%o\n", e->path, e->len, e->mode);
++		}
++		kfree_data(buf, (vm_size_t)e->len + 512);
++	}
++out:
++	kfree_data(h, sizeof(*h));
++}
+ #endif /* ARM64_BOARD_CONFIG_A5XELTE */
+ 
+ void
+@@ -1342,6 +1453,7 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	on7put_install();       /* 0194: boot-arg on7put=1 */
++	on7tail_install();      /* 0209: boot-arg on7tail=1 */
+ #endif
+ 	bsd_init_kprintf("done\n");
+ }

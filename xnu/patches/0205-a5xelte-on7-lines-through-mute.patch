@@ -1,0 +1,19 @@
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -294,7 +294,15 @@
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	if (sweet_console_muted && !panic_active()) {
+-		return;
++		/*
++		 * 0205: with the boot log muted (a5fb_noconsole=1) the handful of
++		 * "ON7 ..." lines (Mali/on7put/on7gl bring-up) are still drawn, so a
++		 * GPU boot can be checked without the log scrolling over the GUI.
++		 * Everything else stays in the persistent log (a5xelte_log_append).
++		 */
++		if (size < 4 || c[0] != 'O' || c[1] != 'N' || c[2] != '7' || c[3] != ' ') {
++			return;
++		}
+ 	}
+ #endif
+ 

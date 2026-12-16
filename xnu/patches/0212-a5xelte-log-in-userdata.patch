@@ -1,0 +1,19 @@
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -1092,7 +1092,15 @@
+ 		for (uint32_t j = 0; j < 4; j++) {
+ 			const uint8_t *p = entry + j * 128;
+ 			bool match = emmc_name_is(p, emmc_partition_name);
+-			bool system_match = emmc_name_is(p, "SYSTEM");
++			/*
++			 * 0212: j7velte has no SYSTEM entry (Android's system
++			 * partition was deleted), so the console ring lives in
++			 * USERDATA, which nothing else uses while the root is
++			 * J7WIN.  If USERDATA is the root, the overlap check in
++			 * emmc_log_start() keeps the ring off.
++			 */
++			bool system_match = emmc_name_is(p, "SYSTEM") ||
++			    emmc_name_is(p, "USERDATA");
+ 
+ 			emmc_note_area(p, s * 4 + j);
+ 			if (match || system_match) {

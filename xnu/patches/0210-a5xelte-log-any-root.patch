@@ -1,0 +1,16 @@
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -1716,8 +1716,12 @@
+ 	int enabled = 0;
+ 	thread_t thread;
+ 	(void)PE_parse_boot_argn("a5log", &enabled, sizeof(enabled));
++	/*
++	 * 0210: the ring is the SYSTEM GPT entry, not the root; the overlap
++	 * checks below keep it clear of the root whatever that is.  Requiring
++	 * emmcroot=USERDATA (the old layout) left the ring off on J7WIN.
++	 */
+ 	if (enabled != 1 || !emmc_ready || !emmc_writable ||
+-	    strcmp(emmc_partition_name, "USERDATA") ||
+ 	    emmc_log_nsectors < A5_LOG_SECTORS ||
+ 	    emmc_log_first_lba == 0 ||
+ 	    (emmc_log_first_lba < emmc_first_lba + emmc_nsectors &&

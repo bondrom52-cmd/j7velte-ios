@@ -1,0 +1,70 @@
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -19,6 +19,7 @@
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
++#include <kern/kalloc.h>
+ #include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -800,6 +801,59 @@
+ 	return emmc_read_multi(lba, count, dst);
+ }
+ 
++/*
++ * 0208: raw bytes from the root partition at OFF (counted from its first
++ * sector) into BUF, OFF need not be sector aligned.  on7tail_install() reads
++ * the files staged in the unused tail of the J7WIN partition (after the 20 GiB
++ * HFS+ volume) from here, so they need not ride in the BOOT image.
++ */
++int
++a5xelte_emmc_read_part(uint64_t off, void *buf, size_t len)
++{
++	uint8_t *dst = buf;
++	uint8_t *bounce;
++	uint64_t pos = off;
++	size_t left = len;
++	int error = 0;
++
++	if (!emmc_ready || buf == NULL || len == 0 || len > (64u << 20)) {
++		return EINVAL;
++	}
++	bounce = kalloc_data(EMMC_MULTI_MAX * 512u, Z_WAITOK);
++	if (bounce == NULL) {
++		return ENOMEM;
++	}
++	lck_mtx_lock(&a5xelte_emmc_lock);
++	while (left) {
++		uint64_t lba = emmc_first_lba + pos / 512u;
++		uint32_t insec = (uint32_t)(pos % 512u);
++		uint32_t nsec = (uint32_t)((insec + left + 511u) / 512u);
++		uint64_t avail;
++		uint32_t take;
++
++		if (nsec > EMMC_MULTI_MAX) {
++			nsec = EMMC_MULTI_MAX;
++		}
++		if (lba > UINT32_MAX) {
++			error = EINVAL;
++			break;
++		}
++		error = emmc_read_run((uint32_t)lba, nsec, bounce);
++		if (error) {
++			break;
++		}
++		avail = (uint64_t)nsec * 512u - insec;
++		take = (uint32_t)(avail < (uint64_t)left ? avail : (uint64_t)left);
++		memcpy(dst, bounce + insec, take);
++		dst += take;
++		pos += take;
++		left -= take;
++	}
++	lck_mtx_unlock(&a5xelte_emmc_lock);
++	kfree_data(bounce, EMMC_MULTI_MAX * 512u);
++	return error;
++}
++
+ static int
+ emmc_write_sector(uint32_t lba, const uint8_t *sector)
+ {

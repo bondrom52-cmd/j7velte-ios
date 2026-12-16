@@ -1,0 +1,65 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -695,7 +695,7 @@
+ 	const char      *expression
+ 	)
+ {
+-#if CONFIG_NONFATAL_ASSERTS
++#if CONFIG_NONFATAL_ASSERTS || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	static TUNABLE(bool, mach_assert, "assertions", true);
+ 
+ 	if (!mach_assert) {
+--- a/osfmk/kern/assert.h
++++ b/osfmk/kern/assert.h
+@@ -70,7 +70,7 @@
+ 
+ __BEGIN_DECLS
+ /* Assert error */
+-#if !CONFIG_NONFATAL_ASSERTS
++#if !CONFIG_NONFATAL_ASSERTS && !defined(ARM64_BOARD_CONFIG_A5XELTE)
+ __abortlike
+ #endif
+ extern void     Assert(
+--- a/osfmk/kern/turnstile.c
++++ b/osfmk/kern/turnstile.c
+@@ -1000,6 +1000,23 @@
+ 	/* Get the thread's turnstile if no turnstile provided */
+ 	if (thread_turnstile == TURNSTILE_NULL) {
+ 		thread_turnstile = thread->turnstile;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		/*
++		 * A thread that just handed its own turnstile to a primitive with
++		 * turnstile_complete(..., &ts, ...) (the workqueue destroy path does
++		 * this) has none left, and the next contended mutex panics here.
++		 * Hand it a fresh one instead of stopping the boot.
++		 */
++		if (thread_turnstile == TURNSTILE_NULL) {
++			static int a5_no_thread_turnstile;
++
++			thread_turnstile = turnstile_alloc();
++			if (a5_no_thread_turnstile++ < 20) {
++				printf("A5XELTE turnstile: thread %p had none, "
++				    "allocated %p\n", thread, thread_turnstile);
++			}
++		}
++#endif
+ 		assert(thread_turnstile != TURNSTILE_NULL);
+ 		assert(thread->inheritor == NULL);
+ 		thread->turnstile = TURNSTILE_NULL;
+@@ -1068,6 +1085,16 @@
+ 	struct turnstile *ret_turnstile = TURNSTILE_NULL;
+ 	struct turnstile *thread_turnstile;
+ 	uint32_t ctsid = thread->ctsid;
++
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	/* A thread used as a compact id already, but still blocked: give it
++	 * a fresh id so the compact-id wait path can run again. */
++	if (ctsid == 0) {
++		ctsid = turnstile_compact_id_get();
++		printf("A5XELTE turnstile: thread %p had no compact id, got 0x%x\n",
++		    thread, ctsid);
++	}
++#endif
+ 
+ 	thread_turnstile = turnstile_prepare_common(proprietor, thread,
+ 	    TURNSTILE_NULL, type);

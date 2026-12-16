@@ -1,0 +1,11 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5576,7 +5576,7 @@
+  * backboardd's dyld policy request with "allow all" under the same boot-arg.
+  */
+ static TUNABLE(uint32_t, on7gl_exec, "on7gl", 0);
+-static const char on7gl_exec_env[] = "DYLD_INSERT_LIBRARIES=/usr/local/bin/libon7gl.dylib";
++static const char on7gl_exec_env[] = "DYLD_INSERT_LIBRARIES=/usr/lib/libon7gl.dylib";
+ 
+ static bool
+ on7gl_exec_wanted(struct image_params *imgp)

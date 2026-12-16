@@ -1,0 +1,25 @@
+name: probe
+
+# Cheap runner probe: which labels are schedulable, what the host is, and how
+# much disk is free before the 20 GiB root build runs there.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "runner label to probe"
+        default: "macos-15-intel"
+
+jobs:
+  probe:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: info
+        run: |
+          set -x
+          uname -a
+          uname -m
+          sysctl -n hw.memsize hw.ncpu || true
+          sw_vers || true
+          df -h / /private/var 2>&1 || true
+          command -v hdiutil newfs_hfs rsync python3

@@ -1,0 +1,37 @@
+--- a/bsd/dev/on7xelte_wifi.c
++++ b/bsd/dev/on7xelte_wifi.c
+@@ -1935,6 +1935,8 @@
+ 	ep[8 + 42] = 2;
+ 	ep[8 + 43] = 0;
+ 	memset(ep + 8 + 44, 0xff, 16);          /* nprobes, active, passive, home time: -1 (defaults) */
++	ep[8 + 48] = 80;                        /* 0183: active 80 ms a channel (the default ~30 heard few) */
++	ep[8 + 49] = ep[8 + 50] = ep[8 + 51] = 0;
+ 	wf_events = 0;
+ 	wf_scan_n = 0;
+ 	wf_scan_done = 0;
+@@ -3841,6 +3843,7 @@
+ 	int16_t rssi, noise;
+ 	uint16_t cap, beacon, iel;
+ 	bool sec;
++	uint8_t age;                            /* 0183: scans since last heard */
+ 	uint8_t ie[512];
+ };
+ 
+@@ -3921,6 +3924,17 @@
+ wf_a8_scan_over(void)
+ {
+ 	lck_mtx_lock(&wf_a8_lock);
++	/* 0183: a network missed by one short scan stays listed for two more */
++	for (uint32_t i = 0; i < wf_bss_n && wf_bss_nn < WF_NBSS; i++) {
++		bool there = false;
++		for (uint32_t j = 0; j < wf_bss_nn && !there; j++) {
++			there = !memcmp(wf_bss_new[j].bssid, wf_bss_tab[i].bssid, 6);
++		}
++		if (!there && wf_bss_tab[i].age < 2) {
++			wf_bss_new[wf_bss_nn] = wf_bss_tab[i];
++			wf_bss_new[wf_bss_nn++].age++;
++		}
++	}
+ 	memcpy(wf_bss_tab, wf_bss_new, wf_bss_nn * sizeof(wf_bss_new[0]));
+ 	wf_bss_n = wf_bss_nn;
+ 	wf_a8_next = 0;

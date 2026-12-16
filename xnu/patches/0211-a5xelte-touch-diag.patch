@@ -1,0 +1,61 @@
+--- a/bsd/dev/on7xelte_input.c
++++ b/bsd/dev/on7xelte_input.c
+@@ -272,10 +272,17 @@
+ 		printf("ON7 INPUT: touch answers (status 0x%02x int 0x%02x)\n", st[0], st[1]);
+ 		ts.on = true;
+ 	}
++	static unsigned reports;
+ 	for (int i = 0; i < TSP_SLOTS; i++) {
+ 		const uint8_t *p = f + i * 8;
+ 		bool down = p[0] == 0x01;
+ 		int x = p[1] | (p[2] << 8), y = p[3] | (p[4] << 8);
++		if (down && reports < 8) {
++			/* 0211: the first contacts, to confirm the report layout. */
++			printf("ON7 INPUT: report slot=%d type=%#x x=%d y=%d z=%u\n",
++			    i, p[0], x, y, p[5]);
++			reports++;
++		}
+ 		if (down && (x > 1079 || y > 1919)) {
+ 			continue;       /* garbage: keep the last state */
+ 		}
+@@ -296,8 +303,16 @@
+ {
+ 	/* RMI4 page 0, then one F01 read: the panel is powered with the display */
+ 	uint8_t page[2] = { 0xff, 0x00 }, st[2];
+-	if (s3c_write(in.i2c3, TSP_ADDR, page, sizeof(page)) ||
+-	    s3c_read(in.i2c3, TSP_ADDR, TSP_F01_DATA, st, sizeof(st))) {
++	int err = s3c_write(in.i2c3, TSP_ADDR, page, sizeof(page));
++	bool write_ok = err == 0;
++
++	if (!err) {
++		err = s3c_read(in.i2c3, TSP_ADDR, TSP_F01_DATA, st, sizeof(st));
++	}
++	if (err) {
++		/* 0211: say which transfer failed; silence was the problem. */
++		printf("ON7 INPUT: touch 0x%x on i2c_3: %s failed (%d), attn dat %#x\n",
++		    TSP_ADDR, write_ok ? "read" : "write", err, rd(in.tpin, 0x04));
+ 		return false;
+ 	}
+ 	printf("ON7 INPUT: touch at 0x%x on i2c_3 (status 0x%02x int 0x%02x)\n", TSP_ADDR, st[0], st[1]);
+@@ -314,7 +329,7 @@
+ 	(void)PE_parse_boot_argn("on7keys", &keys, sizeof(keys));
+ 	(void)PE_parse_boot_argn("on7touch", &touch, sizeof(touch));
+ 	uint32_t stable = keys ? keys_sample() : 0, prev = stable, same = 0;
+-	uint32_t tick = 0;
++	uint32_t tick = 0, tries = 0;
+ 	bool rtc_asked = false;
+ 
+ 	printf("ON7 INPUT: keys %s, touch %s, keys now 0x%x\n", keys ? "on" : "off",
+@@ -342,7 +357,11 @@
+ 			if (!ts.on) {
+ 				/* retry every 2 s (screen off / panel not powered yet) */
+ 				if (tick % 200 == 0) {
+-					(void)touch_wake();
++					tries++;
++					if (!touch_wake() && (tries == 1 || tries % 15 == 0)) {
++						printf("ON7 INPUT: touch silent, %u tries, attn dat %#x\n",
++						    tries, rd(in.tpin, 0x04));
++					}
+ 				}
+ 			} else if (touch_attn()) {
+ 				ts.idle = 0;

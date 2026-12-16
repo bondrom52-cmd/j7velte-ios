@@ -1,0 +1,146 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -23,6 +23,10 @@
+ 
+ static vm_offset_t a5_touch_bus;
+ static vm_offset_t a5_touch_alive;
++/* 0202: the digitizer's own X/Y range, read from the chip at init.  The
++ * HID digitizer service has to normalise against this range, not against
++ * the panel: ZT7538 reports in its configured grid (1080x1920 by default). */
++static int a5_touch_geom_w, a5_touch_geom_h;
+ static vm_offset_t a5_touch_hsi;
+ static int a5_touch_sleep;
+ static bool a5_touch_active[5];
+@@ -410,6 +414,16 @@
+ {
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(5, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&a5_touch_sleep, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* 0202: a failed recovery backs off instead of stopping the worker. */
++static void
++a5touch_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+ 	(void)assert_wait_deadline(&a5_touch_sleep, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -462,15 +476,28 @@
+ 			} else {
+ 				errors = 0;
+ 			}
+-		} else if (idle_ticks < 600) {
++		} else if (idle_ticks < 120000) {
+ 			idle_ticks++;
+ 		}
+-		if (errors >= 8 || idle_ticks >= 600) {
+-			printf("A5XELTE TOUCH: recovery reason=%s attempt=%u\n",
+-			    errors >= 8 ? "transfer" : "health IRQ", recoveries + 1);
+-			if (!a5touch_recover() && ++recoveries >= 3) {
+-				printf("A5XELTE TOUCH: worker stopped after recovery failures\n");
+-				break;
++		/*
++		 * 0202: the digitizer is idle most of the time, so idle is not a
++		 * fault.  Only transfer errors ask for a recovery, and a worker
++		 * never stops for good: it backs off and keeps trying, otherwise
++		 * the screen goes dead for the rest of the boot.  Idle is only a
++		 * ten-minute watchdog: a recovery power-cycles the controller, and
++		 * doing that while the user reaches for the screen loses the first
++		 * tap.
++		 */
++		if (errors >= 8 || idle_ticks >= 120000) {
++			if (recoveries < 8) {
++				printf("A5XELTE TOUCH: recovery reason=%s attempt=%u\n",
++				    errors >= 8 ? "transfer" : "idle watchdog", recoveries + 1);
++			}
++			if (a5touch_recover()) {
++				recoveries = 0;
++			} else {
++				recoveries++;
++				a5touch_sleep_ms(250);
+ 			}
+ 			errors = 0;
+ 			idle_ticks = 0;
+@@ -562,6 +589,8 @@
+ 		    crc, x, y);
+ 		goto fail;
+ 	}
++	a5_touch_geom_w = x;
++	a5_touch_geom_h = y;
+ 	printf("A5XELTE TOUCH: firmware CRC=%#x geometry=%ux%u\n", crc, x, y);
+ 	if (!a5touch_cmd(0x0000) || !a5touch_write_reg(0x00f0, 0) ||
+ 	    !a5touch_write_reg(0x0010, 0) ||
+@@ -613,6 +642,14 @@
+ 	} else {
+ 		printf("A5XELTE TOUCH: contact thread start failed\n");
+ 	}
++}
++
++/* 0202: the digitizer range for the HID service, 0/0 when it never came up. */
++void
++a5xelte_touch_geometry(int *w, int *h)
++{
++	*w = a5_touch_geom_w;
++	*h = a5_touch_geom_h;
+ }
+ 
+ void
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -30,6 +30,13 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++/* 0202: digitizer X/Y range, published by bsd/dev/a5xelte_touch.c.
++ * A linkage specification is only valid at namespace scope, so this
++ * cannot live inside SweetHIDTouch::start. */
++extern "C" void a5xelte_touch_geometry(int *w, int *h);
++#endif
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -435,8 +442,19 @@
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+-	fLogicalW = 720;
+-	fLogicalH = 1280;
++	/*
++	 * 0202: normalise against the digitizer's real range, not the panel.
++	 * The touch driver (bsd/dev/on7xelte_input.c) feeds raw RMI4 pixels,
++	 * 0..1079 x 0..1919.  Against 720x1280 every tap arrived 1.5x too far
++	 * right and down, so most of the screen looked dead.
++	 */
++	{
++		int gw = 0, gh = 0;
++
++		a5xelte_touch_geometry(&gw, &gh);
++		fLogicalW = (gw > 0) ? gw : 1080;
++		fLogicalH = (gh > 0) ? gh : 1920;
++	}
+ 	fOffX = fOffY = 0;
+ #else
+ 	fLogicalW = native ? 1080 : 1125;
+@@ -468,7 +486,7 @@
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
++	x = x < 0 ? 0 : (x >= fLogicalW ? fLogicalW - 1 : x);
+ 	y = y < 0 ? 0 : (y >= fLogicalH ? fLogicalH - 1 : y);
+ 
+ 	IOLockLock(fLock);
+@@ -482,7 +500,7 @@
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
++		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
+ 		    y < SWEET_TOUCH_EDGE_PX || y > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 

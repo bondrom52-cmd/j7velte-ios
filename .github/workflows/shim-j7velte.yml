@@ -1,0 +1,70 @@
+name: shim-j7velte
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "shim/j7velte/**"
+      - ".github/workflows/shim-j7velte.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: cross toolchain
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+
+      - name: build EL1 loader
+        run: |
+          export CC=aarch64-linux-gnu-gcc
+          export LD=aarch64-linux-gnu-ld
+          export OBJCOPY=aarch64-linux-gnu-objcopy
+          bash ./shim/j7velte/build-xnu-boot.sh
+
+      - name: build diagnostic probe
+        run: |
+          export CC=aarch64-linux-gnu-gcc
+          export LD=aarch64-linux-gnu-ld
+          export OBJCOPY=aarch64-linux-gnu-objcopy
+          bash ./shim/j7velte/build-probe.sh
+
+      - name: build display report
+        run: |
+          export CC=aarch64-linux-gnu-gcc
+          export LD=aarch64-linux-gnu-ld
+          export OBJCOPY=aarch64-linux-gnu-objcopy
+          bash ./shim/j7velte/build-hello.sh
+      - name: header check
+        run: |
+          python3 - <<'PY'
+          import struct
+          p = open('shim/j7velte/outxnu/Image','rb').read()
+          print('size', len(p))
+          print('magic', p[56:60])
+          print('load ', hex(struct.unpack_from('<Q', p, 8)[0]))
+          print('entry', hex(struct.unpack_from('<Q', p, 16)[0]))
+          assert p[56:60] == b'ARMd', 'not an arm64 Image'
+          assert struct.unpack_from('<Q', p, 8)[0] == 0x205000, 'unexpected load address'
+          assert len(p) <= 0x10000, 'Image overlaps EMBED_OFFSET'
+          print('OK: Samsung legacy Image header, fits below EMBED_OFFSET')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shim-j7velte
+          path: shim/j7velte/outxnu/Image
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-j7velte
+          path: shim/j7velte/out/Image
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-j7velte
+          path: shim/j7velte/outhello/Image
+          if-no-files-found: error

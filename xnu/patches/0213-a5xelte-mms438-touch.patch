@@ -1,0 +1,510 @@
+--- a/bsd/dev/on7xelte_input.c
++++ b/bsd/dev/on7xelte_input.c
+@@ -5,12 +5,12 @@
+  *   - keys, ALIVE pinctrl 0x139f0000, all active low inputs:
+  *     Power GPA0-0 (DAT +0x44 bit0), Home GPA1-7 (+0x64 bit7),
+  *     Vol+ GPA2-0 and Vol- GPA2-1 (+0x84 bit0/bit1).
+- *   - touch: Synaptics TD4300 (RMI4) at 0x70 on i2c_3 0x13840000, pins
+- *     gpc3-0/1 (pinctrl TOUCH 0x139d0000) switched to I2C, ATTN on gpc3-2
+- *     (active low). F01 data at 0x04 (+1 = interrupt status, read clears
+- *     ATTN), F12 data at 0x08: 8 bytes per finger (type, x lo/hi, y lo/hi,
+- *     z, wx, wy), type 1 = finger. Coordinates are panel pixels 1080x1920,
+- *     which is SweetHID's A5XELTE logical size.
++ *   - touch: on j7velte a Melfas MMS-438 (MIP4) at 0x48 on the same i2c_3
++ *     0x13840000 with the same pins, gpc3-0/1 (pinctrl TOUCH 0x139d0000) to
++ *     I2C and ATTN on gpc3-2; 0213 replaced the A5's RMI4 TD4300 path with
++ *     it (recovery dmesg: mms_ts 5-0048, tsp_melfas/mms438_j7ve.fw,
++ *     max_x 720 max_y 1280, product J7_IRIS). The panel's 3.3 V (tsp_dvdd)
++ *     is S2MPU05 LDO34, off until a5xelte_tsp_power() turns it on.
+  *   - fuel gauge: S2MU005 at 0x3b on i2c_4 0x13830000, pins gpc4-0/1
+  *     (pinctrl TOP 0x139b0000 +0x60). VBAT 0x04 (mV = raw * 1000 >> 13),
+  *     current 0x06 (signed, mA = -raw * 1000 >> 12, positive = charging),
+@@ -18,9 +18,9 @@
+  *
+  * The two buses are the old S3C2440-style controller, driven polled here
+  * (IICCON 0xab: ack, PCLK/16/12, about 385 kHz, verified live). No
+- * interrupts are used and nothing but the I2C controllers and the two pin
+- * mux nibble pairs is written. The touch controller and the fuel gauge are
+- * only read, except the RMI4 page select (0xff = 0).
++ * interrupts are used. The touch controller and the fuel gauge are only
++ * read here (the touch log event is cleared too); the panel's 3.3 V LDO34 is
++ * switched on by a5xelte_tsp_power() in bsd/dev/a5xelte_dvfs.c.
+  *
+  * Boot-args: on7input=0 turns all of it off; on7touch=0 / on7keys=0 one
+  * part. The fuel gauge is read by SweetBattery through on7xelte_fg_read().
+@@ -39,6 +39,7 @@
+ extern void sweet_hid_key(int key, int down);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ extern bool a5xelte_rtc_boot(void);   /* a5xelte_dvfs.c */
++extern int a5xelte_tsp_power(int on); /* a5xelte_dvfs.c, 0213 */
+ 
+ void on7xelte_input_start(void);
+ int on7xelte_fg_read(unsigned *mv, int *ma, unsigned *soc100);
+@@ -56,9 +57,7 @@
+ #define CON_NACK        0x2bu
+ #define CON_PEND        0x10u
+ 
+-#define TSP_ADDR        0x70
+-#define TSP_F01_DATA    0x04
+-#define TSP_F12_DATA    0x08
++#define TSP_ADDR        0x48            /* Melfas MMS-438, MIP4 */
+ #define TSP_SLOTS       10
+ #define FG_ADDR         0x3b
+ 
+@@ -143,12 +142,24 @@
+ 	return 0;
+ }
+ 
+-static int
+-s3c_read(vm_offset_t b, uint8_t addr7, uint8_t reg, uint8_t *buf, uint32_t n)
+-{
+-	if (s3c_start_tx(b, addr7) || s3c_tx_byte(b, reg)) {
++/*
++ * 0213: register phase of any length.  MIP4 registers are 16 bit, so the
++ * touch reads write {R0,R1} before the repeated START; one byte is what the
++ * fuel gauge uses.
++ */
++static int
++s3c_read_n(vm_offset_t b, uint8_t addr7, const uint8_t *reg, uint32_t rn,
++    uint8_t *buf, uint32_t n)
++{
++	if (s3c_start_tx(b, addr7)) {
+ 		s3c_stop(b, false);
+ 		return -1;
++	}
++	for (uint32_t i = 0; i < rn; i++) {
++		if (s3c_tx_byte(b, reg[i])) {
++			s3c_stop(b, false);
++			return -1;
++		}
+ 	}
+ 	wr(b, IICDS, ((uint32_t)addr7 << 1) | 1u);
+ 	wr(b, IICSTAT, 0xb0);                           /* repeated START, master receive */
+@@ -167,6 +178,12 @@
+ 	}
+ 	s3c_stop(b, true);
+ 	return 0;
++}
++
++static int
++s3c_read(vm_offset_t b, uint8_t addr7, uint8_t reg, uint8_t *buf, uint32_t n)
++{
++	return s3c_read_n(b, addr7, &reg, 1, buf, n);
+ }
+ 
+ static int
+@@ -228,14 +245,77 @@
+ 	       (!(a1 & 0x80u) ? 8u : 0);
+ }
+ 
+-/* ---- touch ------------------------------------------------------------- */
++/* ---- touch: Melfas MMS-438 (MIP4) -------------------------------------- */
++
++/*
++ * 0213: the digitizer is a Melfas MMS-438 at 0x48 on i2c_3 (0x13840000), not
++ * the RMI4 TD4300 the A5XELTE board has.  Recovery's own dmesg:
++ *   mms_ts 5-0048: mms_parse_devicetree: fw_name tsp_melfas/mms438_j7ve.fw
++ *                  max_x:720 max_y:1280 int:158 irq:9 sda:156 scl:157
++ *   mms_ts 5-0048: mms_init_config - product_name[J7_IRIS]
++ *                  max_x[720] max_y[1280] node_x[14] node_y[24]
++ * Registers are 16 bit (melfas_mms400_reg.h): the master writes {R0,R1} and
++ * reads the value after a repeated START.
++ *
++ *   INFO  0x01/0x00 16 B product name, 0x01/0x10 7 B resolution + nodes
++ *   CTRL  0x06/0x00 ready status: 0xa0 event, 0x05 none, 0x77 log
++ *   EVENT 0x02/0x10 packet info (size = b & 0x7f, category = b >> 7)
++ *         0x02/0x11 packet data, 8 B per contact:
++ *         [0] press 0x80 | screen 0x40 | hover 0x20 | palm 0x10 | id - 1
++ *         [1] x[11:8] low nibble, y[11:8] high nibble
++ *         [2] x[7:0]  [3] y[7:0]  [4] pressure  [5] sum size
++ *         [6] major   [7] minor
++ *
++ * The panel's 3.3 V rail is S2MPU05 LDO34 ("tsp_dvdd") and the bootloader
++ * leaves it off - Android's mms_ts enables it in mms_power_control - so the
++ * chip does not answer at all until a5xelte_tsp_power(1) has run.  That is
++ * what "touch silent" was (on7tsp=0 skips the PMIC for an A/B test).
++ *
++ * Everything is polled, so nothing depends on the ATTN pin any more: the
++ * ready status says whether a packet is queued and ATTN is only logged when
++ * a read fails.  Panel 720x1280 -> SweetHID's 1080x2400.
++ */
++
++#define MIP_INFO        0x01
++#define MIP_INFO_NAME   0x00
++#define MIP_INFO_RES    0x10
++#define MIP_EVENT       0x02
++#define MIP_EVENT_INFO  0x10
++#define MIP_EVENT_DATA  0x11
++#define MIP_CTRL        0x06
++#define MIP_CTRL_READY  0x00
++#define MIP_LOG         0x10
++#define MIP_LOG_TRIGGER 0x14
++#define MIP_ST_NONE     0x05
++#define MIP_ST_READY    0xa0
++#define MIP_ST_LOG      0x77
++#define MIP_PRESS       0x80
++#define MIP_SCREEN      0x40
++#define MIP_ID          0x0f
++#define TSP_REC         8
+ 
+ static struct {
+ 	bool     on;            /* controller answered */
++	bool     power;         /* let touch_wake() enable the panel's LDO34 */
++	bool     powered;       /* LDO34 is on */
+ 	uint32_t down;          /* slots reported down */
+ 	int      x[TSP_SLOTS], y[TSP_SLOTS];
+-	uint32_t fails, idle;
++	uint32_t fails, packets;
+ } ts;
++
++static int
++mip_read(uint8_t r0, uint8_t r1, uint8_t *buf, uint32_t n)
++{
++	uint8_t reg[2] = { r0, r1 };
++	return s3c_read_n(in.i2c3, TSP_ADDR, reg, sizeof(reg), buf, n);
++}
++
++static int
++mip_write1(uint8_t r0, uint8_t r1, uint8_t v)
++{
++	uint8_t msg[3] = { r0, r1, v };
++	return s3c_write(in.i2c3, TSP_ADDR, msg, sizeof(msg));
++}
+ 
+ static void
+ touch_release_all(void)
+@@ -248,74 +328,166 @@
+ 	ts.down = 0;
+ }
+ 
+-static bool
+-touch_attn(void)
+-{
+-	return !(rd(in.tpin, 0x04) & (1u << 2));        /* gpc3-2 low = report pending */
++/* Ready status: 0xa0 = a packet is queued, 0x05 = nothing, 0x77 = log. */
++static int
++touch_ready(void)
++{
++	uint8_t st = 0;
++	if (mip_read(MIP_CTRL, MIP_CTRL_READY, &st, 1)) {
++		return -1;
++	}
++	return st;
+ }
+ 
+ static void
+ touch_service(void)
+ {
+-	uint8_t st[2], f[TSP_SLOTS * 8];
+-	if (s3c_read(in.i2c3, TSP_ADDR, TSP_F01_DATA, st, sizeof(st)) ||
+-	    s3c_read(in.i2c3, TSP_ADDR, TSP_F12_DATA, f, sizeof(f))) {
++	uint8_t info = 0, buf[TSP_SLOTS * TSP_REC];
++	static unsigned shown;
++
++	for (int pass = 0; pass < 4; pass++) {
++		int st = touch_ready();
++
++		if (st < 0) {
++			goto dead;
++		}
++		if (st == MIP_ST_LOG) {
++			(void)mip_write1(MIP_LOG, MIP_LOG_TRIGGER, 0);
++			continue;
++		}
++		if (st != MIP_ST_READY && st != MIP_ST_NONE && shown++ < 4) {
++			printf("ON7 INPUT: touch ready status 0x%02x\n", st);
++		}
++		/*
++		 * 0213: the packet is not gated on the ready status - the
++		 * packet info says by itself whether anything is queued
++		 * (size 0 = nothing), so an unexpected ready value cannot
++		 * stop the reports.
++		 */
++		if (mip_read(MIP_EVENT, MIP_EVENT_INFO, &info, 1)) {
++			goto dead;
++		}
++		uint32_t size = info & 0x7fu;
++		if (size == 0) {
++			break;
++		}
++		if (size > sizeof(buf)) {
++			size = sizeof(buf);
++		}
++		if (mip_read(MIP_EVENT, MIP_EVENT_DATA, buf, size)) {
++			goto dead;
++		}
++		ts.packets++;
++		if (info & 0x80u) {                     /* alert (ESD, wakeup, ...) */
++			if (shown < 4) {
++				printf("ON7 INPUT: touch alert 0x%02x size %u\n", buf[0], size);
++				shown++;
++			}
++			continue;
++		}
++		for (uint32_t i = 0; i + TSP_REC <= size; i += TSP_REC) {
++			const uint8_t *p = buf + i;
++			int slot = (p[0] & MIP_ID) - 1;
++			int x = p[2] | ((p[1] & 0x0fu) << 8);
++			int y = p[3] | (((p[1] >> 4) & 0x0fu) << 8);
++			bool down = (p[0] & MIP_PRESS) != 0;
++
++			if (!(p[0] & MIP_SCREEN)) {
++				continue;               /* touchkey record, not us */
++			}
++			if (slot < 0 || slot >= TSP_SLOTS) {
++				if (shown < 8) {
++					printf("ON7 INPUT: touch bad id 0x%02x\n", p[0]);
++					shown++;
++				}
++				continue;
++			}
++			if (down) {
++				/* 720x1280 panel -> SweetHID's 1080x2400 logical size */
++				int sx = x * 3 / 2, sy = y * 15 / 8;
++				if (sx > 1079) {
++					sx = 1079;
++				}
++				if (sy > 2399) {
++					sy = 2399;
++				}
++				if (shown < 8) {
++					printf("ON7 INPUT: touch slot %d raw %d,%d -> %d,%d p %u\n",
++					    slot, x, y, sx, sy, (unsigned)p[4]);
++					shown++;
++				}
++				ts.x[slot] = sx;
++				ts.y[slot] = sy;
++				ts.down |= 1u << slot;
++				sweet_hid_touch(slot, 1, sx, sy);
++			} else if (ts.down & (1u << slot)) {
++				ts.down &= ~(1u << slot);
++				sweet_hid_touch(slot, 0, ts.x[slot], ts.y[slot]);
++			}
++		}
++	}
++	ts.fails = 0;
++	return;
++
++dead:
++	ts.fails++;
++	if (ts.fails < 3) {
++		printf("ON7 INPUT: touch read failed (%u), attn dat %#x\n", ts.fails,
++		    rd(in.tpin, 0x04));
++	}
++	if (ts.fails >= 3) {
+ 		if (ts.on) {
+ 			printf("ON7 INPUT: touch stopped answering\n");
+-			touch_release_all();
+-		}
++		}
++		touch_release_all();
+ 		ts.on = false;
+-		ts.fails++;
+-		return;
+-	}
+-	if (!ts.on) {
+-		printf("ON7 INPUT: touch answers (status 0x%02x int 0x%02x)\n", st[0], st[1]);
+-		ts.on = true;
+-	}
+-	static unsigned reports;
+-	for (int i = 0; i < TSP_SLOTS; i++) {
+-		const uint8_t *p = f + i * 8;
+-		bool down = p[0] == 0x01;
+-		int x = p[1] | (p[2] << 8), y = p[3] | (p[4] << 8);
+-		if (down && reports < 8) {
+-			/* 0211: the first contacts, to confirm the report layout. */
+-			printf("ON7 INPUT: report slot=%d type=%#x x=%d y=%d z=%u\n",
+-			    i, p[0], x, y, p[5]);
+-			reports++;
+-		}
+-		if (down && (x > 1079 || y > 1919)) {
+-			continue;       /* garbage: keep the last state */
+-		}
+-		if (down) {
+-			ts.x[i] = x;
+-			ts.y[i] = y;
+-			ts.down |= 1u << i;
+-			sweet_hid_touch(i, 1, x, y);
+-		} else if (ts.down & (1u << i)) {
+-			ts.down &= ~(1u << i);
+-			sweet_hid_touch(i, 0, ts.x[i], ts.y[i]);
+-		}
+ 	}
+ }
+ 
+ static bool
+ touch_wake(void)
+ {
+-	/* RMI4 page 0, then one F01 read: the panel is powered with the display */
+-	uint8_t page[2] = { 0xff, 0x00 }, st[2];
+-	int err = s3c_write(in.i2c3, TSP_ADDR, page, sizeof(page));
+-	bool write_ok = err == 0;
+-
+-	if (!err) {
+-		err = s3c_read(in.i2c3, TSP_ADDR, TSP_F01_DATA, st, sizeof(st));
+-	}
+-	if (err) {
+-		/* 0211: say which transfer failed; silence was the problem. */
+-		printf("ON7 INPUT: touch 0x%x on i2c_3: %s failed (%d), attn dat %#x\n",
+-		    TSP_ADDR, write_ok ? "read" : "write", err, rd(in.tpin, 0x04));
++	uint8_t name[16], res[7];
++	char nm[sizeof(name) + 1];
++	static unsigned tries;
++	bool loud;
++	int st;
++
++	tries++;
++	loud = tries == 1 || tries % 15 == 0;
++	if (ts.power && !ts.powered) {
++		/* LDO34 = tsp_dvdd, 3.3 V; idempotent */
++		if (a5xelte_tsp_power(1) == 0) {
++			ts.powered = true;
++		}
++	}
++	if (mip_read(MIP_INFO, MIP_INFO_NAME, name, sizeof(name))) {
++		if (loud) {
++			printf("ON7 INPUT: touch 0x%x name read failed, attn dat %#x\n", TSP_ADDR,
++			    rd(in.tpin, 0x04));
++		}
+ 		return false;
+ 	}
+-	printf("ON7 INPUT: touch at 0x%x on i2c_3 (status 0x%02x int 0x%02x)\n", TSP_ADDR, st[0], st[1]);
++	for (unsigned i = 0; i < sizeof(name); i++) {
++		nm[i] = (name[i] >= 0x20 && name[i] < 0x7f) ? (char)name[i] : '.';
++	}
++	nm[sizeof(name)] = '\0';
++	st = touch_ready();
++	uint32_t xr = 0, yr = 0, nx = 0, ny = 0;
++	if (!mip_read(MIP_INFO, MIP_INFO_RES, res, sizeof(res))) {
++		xr = res[0] | ((uint32_t)res[1] << 8);
++		yr = res[2] | ((uint32_t)res[3] << 8);
++		nx = res[4];
++		ny = res[5];
++	}
++	if (loud || st >= 0) {
++		printf("ON7 INPUT: touch \"%s\" %ux%u nodes %ux%u ready 0x%02x\n", nm, xr, yr,
++		    nx, ny, st < 0 ? 0 : st);
++	}
++	if (st < 0) {
++		return false;
++	}
++	ts.fails = 0;
+ 	ts.on = true;
+ 	return true;
+ }
+@@ -355,7 +527,7 @@
+ 		}
+ 		if (touch) {
+ 			if (!ts.on) {
+-				/* retry every 2 s (screen off / panel not powered yet) */
++				/* retry every 2 s (panel off, or LDO34 not up yet) */
+ 				if (tick % 200 == 0) {
+ 					tries++;
+ 					if (!touch_wake() && (tries == 1 || tries % 15 == 0)) {
+@@ -363,12 +535,8 @@
+ 						    tries, rd(in.tpin, 0x04));
+ 					}
+ 				}
+-			} else if (touch_attn()) {
+-				ts.idle = 0;
+-				touch_service();
+-			} else if (ts.down && ++ts.idle >= 50) {
+-				/* no report for 500 ms with fingers down: re-read once */
+-				ts.idle = 0;
++			} else {
++				/* 0213: polled; the ready status queues the packet */
+ 				touch_service();
+ 			}
+ 		}
+@@ -406,6 +574,9 @@
+ 		printf("ON7 INPUT: mapping failed\n");
+ 		return;
+ 	}
++	int tsp = 1;                            /* 0213: on7tsp=0 skips LDO34 */
++	(void)PE_parse_boot_argn("on7tsp", &tsp, sizeof(tsp));
++	ts.power = tsp != 0;
+ 	in.grp = lck_grp_alloc_init("on7input", LCK_GRP_ATTR_NULL);
+ 	in.fg_lock = lck_mtx_alloc_init(in.grp, LCK_ATTR_NULL);
+ 	pins_to_i2c(in.top, 0x60, "gpc4 (fuel gauge)");
+--- a/bsd/dev/a5xelte_dvfs.c
++++ b/bsd/dev/a5xelte_dvfs.c
+@@ -159,6 +159,7 @@
+ bool a5xelte_dvfs_command(const char *cmd, const char *arg);
+ void a5xelte_dvfs_tick(void);
+ bool a5xelte_rtc_boot(void);
++int a5xelte_tsp_power(int on);
+ 
+ /* HSI2C_0 (PMIC bus) and its batcher */
+ #define HSI2C_PA                0x10510000ull
+@@ -709,6 +710,71 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0213: the touch panel's 3.3 V is S2MPU05 LDO34 (L34CTRL 0x50; the DT names
++ * it "tsp_dvdd" and, unlike LDO33, gives it no regulator-boot-on, so it is
++ * off until someone enables it - Android's mms_ts does that in
++ * mms_power_control).  LDO34 is in the 1.8 V + 25 mV family, so 3.3 V is
++ * 0x3c, and bits 7:6 are the same enable field as LDO25 (0xc0 = on).
++ * on < 0 only reports.  The MMS-438 does not answer on i2c_3 before this.
++ */
++#define PMIC_L34CTRL    0x50
++#define L34_SEL_3300    0x3c
++#define L34_ENABLE      0xc0
++
++int
++a5xelte_tsp_power(int on)
++{
++	uint8_t cur = 0, back = 0, want, msg[2];
++
++	if (!dv_map()) {
++		return -1;
++	}
++	if (dv.slave) {
++		return -1;              /* another slave owns the bus right now */
++	}
++	if (pm_read(PMIC_L34CTRL, &cur)) {
++		printf("USB> tsp: LDO34 read failed\n");
++		return -1;
++	}
++	if (on < 0) {
++		printf("USB> tsp: LDO34 ctrl 0x%02x (%s, %u mV)\n", cur,
++		    (cur & L34_ENABLE) == L34_ENABLE ? "on" : "off",
++		    (unsigned)(1800 + 25 * (cur & 0x3f)));
++		return 0;
++	}
++	want = (uint8_t)(cur & 0x3f);
++	if (want < L34_SEL_3300) {
++		want = L34_SEL_3300;    /* never below the 3.3 V the DT asks for */
++	}
++	if (on) {
++		want |= L34_ENABLE;
++	}
++	if (cur == want) {
++		printf("USB> tsp: LDO34 already 0x%02x\n", cur);
++		return 0;
++	}
++	msg[0] = PMIC_L34CTRL;
++	msg[1] = want;
++	if (pm_xfer(false, msg, sizeof(msg), true)) {
++		return -1;
++	}
++	for (int i = 0; i < 10; i++) {          /* enable time 128 us, ramp 12 mV/us */
++		if (!pm_read(PMIC_L34CTRL, &back) && back == want) {
++			break;
++		}
++		delay(1000);
++	}
++	if (back != want) {
++		printf("USB> tsp: LDO34 read back 0x%02x, wanted 0x%02x\n", back, want);
++		return -1;
++	}
++	printf("USB> tsp: LDO34 0x%02x -> 0x%02x (%s, %u mV)\n", cur, back, on ? "on" : "off",
++	    (unsigned)(1800 + 25 * (back & 0x3f)));
++	delay(30000);                           /* panel reset + firmware boot */
++	return 0;
++}
++
+ /* ---- 0155: cod3026x codec at 0x04 ---- */
+ 
+ #define CODEC_ADDR      0x04

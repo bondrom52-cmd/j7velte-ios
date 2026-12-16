@@ -1,0 +1,25 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -843,6 +843,22 @@
+ 	sweet_early_mark(18, "fbcon mapping returned");
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&sweet_fbcon_serial_functions);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		/*
++		 * 0206: a5fb_noconsole=1 means no boot log over the panel at all, not
++		 * only from the first GUI frame (AppleCLCD::present): mute the console
++		 * here, at serial_init, so the ~30 s of kprintf lines between here and
++		 * backboardd never reach the screen.  Panics and "ON7 ..." lines still
++		 * draw (serial_console.c, 0205), and everything is in the persistent
++		 * log (a5xelte_log_append).
++		 */
++		int quiet = 0;
++		if (PE_parse_boot_argn("a5fb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++			extern int sweet_console_muted;
++
++			sweet_console_muted = 1;
++		}
++#endif
+ 	}
+ }
+ 

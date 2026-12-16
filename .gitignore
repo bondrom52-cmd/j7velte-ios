@@ -1,0 +1,21 @@
+# device dumps: persist/modemst/fsg hold IMEI + calibration; live DT holds the serial
+backup/
+dtb/
+recovery/
+# third-party/Apple sources fetched for reading
+research/
+shim/out/
+xnu/out/
+xnu/out-*/
+__pycache__/
+
+# on7xelte shim build output
+shim/on7xelte/outxnu/
+shim/on7xelte/out4k/
+shim/on7xelte/out4kc/
+shim/on7xelte/out/
+
+# j7velte shim build output
+shim/j7velte/outxnu/
+shim/j7velte/out/
+shim/j7velte/outhello/
